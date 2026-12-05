@@ -146,14 +146,18 @@ def proteus_delete(target) -> dict:
 
 @mcp.tool()
 def proteus_build(parts: list | None = None, wires: list | None = None, labels: list | None = None,
-                  save: bool = True) -> dict:
+                  save: bool = True, offline: bool = True) -> dict:
     """Batch-build a circuit (much faster than single calls).
     parts:  [{"item": "74LS86", "x": -2000, "y": 2800, "kind": "component", "rotation": 0,
               "mirror": "", "fields": {...}}, ...]
     wires:  [["U1:A.Y", "U2:A.A"], ["DCLOCK node as [x,y]", "U1:A.B"], ...]
     labels: [{"target": "U1:A.A", "name": "A"}, {"target": [x, y], "name": "S"}, ...]
     Parts are placed first (refs are assigned by ISIS in placement order: U1, U2 ... gates fill U1:A, U1:B ...),
-    then wires and labels. Returns the final parts/pins and netlist so you can check the result."""
+    then wires and labels. Returns the final parts/pins and netlist so you can check the result.
+    offline=True (default) writes wires and labels straight into the project file and reloads it:
+    seconds instead of minutes and no mouse use. Wires then need explicit corners unless both ends
+    are pins (a simple orthogonal route is generated); a pin can take only one wire, so join
+    several pins with labels of the same name. offline=False draws everything in the GUI."""
     def f():
         log = []
         for spec in parts or []:
@@ -162,11 +166,14 @@ def proteus_build(parts: list | None = None, wires: list | None = None, labels: 
             spec.setdefault("kind", "component")
             r = S.place(item, spec.pop("x"), spec.pop("y"), report=False, **spec)
             log.append(r)
-        D, _ = S.design() if (wires or labels) else (None, None)
-        for w in wires or []:
-            log.append({"wire": S.wire(w, D)})
-        for l in labels or []:
-            log.append(S.label(l["target"], l["name"], D=D))
+        if offline and (wires or labels):
+            log.append({"offline": S.connect_offline(wires, labels)})
+        else:
+            D, _ = S.design() if (wires or labels) else (None, None)
+            for w in wires or []:
+                log.append({"wire": S.wire(w, D)})
+            for l in labels or []:
+                log.append(S.label(l["target"], l["name"], D=D))
         if save:
             S.save()
         D, nl = S.design(save=False)

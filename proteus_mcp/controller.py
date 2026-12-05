@@ -11,10 +11,12 @@ from pathlib import Path
 import win32con
 import win32gui
 
-from . import coords, dsn, sdf, win
+from . import coords, dsn, dsnwrite, sdf, win
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "blank.pdsprj"
+SCHEMATIC_TAB = 8511  # global toolbar: Schematic Capture
+CLOSE_PROJECT = 518
 SHOTS = Path(os.environ.get("PROTEUS_MCP_OUT", ROOT / "out"))
 
 
@@ -33,6 +35,11 @@ class Session:
                 return self.p
             except win.ProteusError:
                 pass
+        main = win.find_main()
+        if main and " - Schematic Capture" not in win32gui.GetWindowText(main) and                 win32gui.GetWindowText(main).count(" - ") == 1:
+            # a project is open but its schematic tab is not: open it (global toolbar button)
+            win32gui.PostMessage(main, win32con.WM_COMMAND, SCHEMATIC_TAB, 0)
+            time.sleep(2.5)
         self.p = win.attach(launch)
         self.view = None
         return self.p
@@ -562,6 +569,75 @@ class Session:
         time.sleep(0.4)
         p.set_mode("select")
         return {"label": name, "at": (lx, ly)}
+
+    def connect_offline(self, wires=(), labels=(), reload=True):
+        """Write wires and wire labels straight into ROOT.DSN, then reload the project.
+        No mouse, no foreground. wires: [[pt, pt, ...]]; labels: [{"target": pt, "name": str}],
+        pt = 'REF.PIN' or [x, y]. A label on a pin draws a 200-thou stub; a label on [x, y]
+        goes on a wire from this batch passing through that point (or a stub if a pin is there)."""
+        D, _ = self.design(save=True)
+        path = self.current_project()
+        w = dsnwrite.Writer(path)
+        try:
+            for pts in wires or []:
+                w.wire([self.resolve_point(D, q)[:2] for q in pts])
+            for l in labels or []:
+                x, y, pin = self.resolve_point(D, l["target"])
+                if pin or w.pin_at((x, y)):
+                    w.label_pin((x, y), l["name"])
+                else:
+                    w.label_on((x, y), l["name"])
+        except dsnwrite.WriteError as e:
+            raise win.ProteusError(str(e))
+        info = w.save(path)
+        if reload:
+            self.reload()
+        return info
+
+    def reload(self):
+        """Re-open the current project from disk after an offline edit. Opening the project that
+        is already open crashes ISIS 8.10, so close it first."""
+        path = self.current_project()
+        stem = Path(path).stem.lower()
+        main = self.proteus().main
+        pid = self.p.pid
+        win32gui.PostMessage(main, win32con.WM_COMMAND, CLOSE_PROJECT, 0)
+        t = time.time()
+        while time.time() - t < 15:
+            time.sleep(0.4)
+            for h, title in win.dialogs_of(pid):  # "save changes?" -> No (already saved)
+                if win32gui.GetClassName(h) == "#32770" and not self.is_file_dialog(h):
+                    for cid in (7, 2):
+                        if win.dlg_item(h, cid):
+                            win.click_button(h, cid)
+                            break
+            if not win32gui.GetWindowText(main).lower().startswith(stem + " -"):
+                break
+        else:
+            raise win.ProteusError("could not close the project for reloading")
+        self.p = None
+        time.sleep(0.5)
+        win32gui.PostMessage(main, win32con.WM_COMMAND, win.CMD["open_project"], 0)
+        d = None
+        t = time.time()
+        while time.time() - t < 15 and not d:
+            time.sleep(0.3)
+            d = next((h for h, _ in win.dialogs_of(pid)
+                      if win32gui.GetClassName(h) == "#32770" and self.is_file_dialog(h)), None)
+        if not d:
+            raise win.ProteusError("open dialog did not appear while reloading")
+        win.file_dialog_set(d, path)
+        t = time.time()
+        while time.time() - t < 30:
+            time.sleep(0.5)
+            if any("Fatal" in title for _, title in win.dialogs_of(pid)):
+                raise win.ProteusError(f"ISIS rejected the offline-edited file (backup: {path}.offline.bak)")
+            if win32gui.GetWindowText(main).lower().startswith(stem + " -"):
+                time.sleep(1.5)
+                break
+        self.proteus()
+        self.view = None
+        return path
 
     # -------------------------------------------------------------- simulation
     def sim(self, action):

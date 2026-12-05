@@ -1,0 +1,6 @@
+out/
+scratch/
+__pycache__/
+*.pyc
+*.pdsbak
+*.workspace

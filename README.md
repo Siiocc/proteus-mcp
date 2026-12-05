@@ -1,0 +1,61 @@
+# proteus-mcp
+
+给 Proteus 8（ISIS 原理图 + VSM 仿真）用的 MCP 服务器。按本机 **Proteus 8.10**（`D:\Proteus 8 Professional`）逆向实现，已注册到 Claude Code（用户级，名字 `proteus`）。
+
+## 能做什么
+
+| 工具 | 作用 | 是否占用屏幕 |
+|---|---|---|
+| `proteus_new` / `proteus_open` / `proteus_save` | 新建（复制 `templates/blank.pdsprj`）、打开、保存/另存 | 后台 |
+| `proteus_build` | **批量搭电路**：放元件、连线、加网络标号，最后返回元件引脚坐标和网表 | 短暂前台 |
+| `proteus_place` | 放一个元件/终端/信号源/仪器/探针，可同时填属性 | 短暂前台 |
+| `proteus_wire` / `proteus_label` | 引脚到引脚连线（ISIS 自动走线）/ 从引脚拉短线并加网络标号 | 短暂前台 |
+| `proteus_edit` / `proteus_delete` | 按对话框字段名改属性（Part Value、Frequency (Hz)…）/ 删除 | 短暂前台 |
+| `proteus_parts` | 列出每个元件的位置、旋转和**每个引脚的绝对坐标** | 后台 |
+| `proteus_netlist` | 编译网表，返回每个网络连了哪些引脚，以及悬空引脚 | 后台 |
+| `proteus_sim` / `proteus_run` | 仿真 运行/暂停/停止/单步，或跑 N 秒后暂停 | 后台 |
+| `proteus_analyser` | 一键逻辑分析仪：启动仿真→按 Capture→等采满→暂停→截图 | 后台 |
+| `proteus_screenshot` | 截原理图画布/整窗/仪器弹窗（PrintWindow，不抓桌面） | 后台 |
+| `proteus_command` | 按菜单路径执行任意菜单项（`?` 列出全部） | 后台 |
+| `proteus_dialogs` / `proteus_status` / `proteus_pick` | 弹窗处理、状态、往元件库挑选器加器件 | 后台 |
+
+坐标单位是 thou（千分之一英寸），y 向上，(0,0) 是图纸中心，和 ISIS 状态栏显示的数字一致。用 100 的倍数，引脚就落在 0.1 英寸网格上。
+
+## 例子（全减器，已实测）
+
+```json
+proteus_build(
+  parts=[{"item":"DCLOCK","x":-3500,"y":1200,"kind":"generator",
+          "fields":{"Generator Name":"A","Frequency (Hz)":"250"}},
+         {"item":"74LS86","x":-1600,"y":1600},
+         {"item":"LOGIC ANALYSER","x":2700,"y":300,"kind":"instrument"}],
+  wires=[[[-3500,1200],[-3100,1200]]],
+  labels=[{"target":[-3300,1200],"name":"A"},
+          {"target":"U1:A.A","name":"A"},
+          {"target":"LOGIC ANALYSER.A0","name":"A"}])
+```
+
+`examples/full_subtractor.py` 是完整的一位全减器搭建脚本（3 个时钟 + 7 个门 + 分析仪，26 个标号），约 4.5 分钟搭完，网表全部正确。
+
+## 原理（为什么这样做）
+
+- 主窗口是原生 Win32：菜单/工具栏命令用 `WM_COMMAND` 直接发，对话框用控件消息填写，全在后台。
+- 选元件对话框是 Qt：往关键字框发 `WM_CHAR` + 回车即可。
+- 画布读的是真实光标位置，后台消息点不动，所以放置/连线时会**短暂切到前台、移动鼠标**，结束后还原原来的窗口和光标位置。
+- 每次画布操作前先"缩放到整页"，坐标映射由状态栏坐标 OCR（rapidocr）标定一次，缓存在 `out/calibration.json`。
+- 引脚坐标来自解析 `ROOT.DSN`（`proteus_mcp/dsn.py` 顶部注释写了记录格式），元件位号来自 ISIS 自己编译的 SDF 网表（EID 对应）。
+- 仿真状态读 Debug 菜单的使能状态；仪器弹窗的波形画在子窗口里，截图时逐个子窗口拼接。
+
+## 已知限制
+
+- 放置/连线/标号/改属性期间会占用鼠标几秒，期间别动鼠标。
+- 只支持单张图纸；放置失败（位置被占、出图纸）会报错，不会静默。
+- 逻辑分析仪默认分辨率 0.5 ms，要约 5 秒仿真时间才采满。
+- 只在 Proteus 8.10 + 2560×1600、150% 缩放下测过；换版本要重新验证 DSN 格式。
+- 依赖：`pip install -r requirements.txt`。
+
+## 手动注册（已注册过可忽略）
+
+```powershell
+claude mcp add -s user proteus -- "C:\Program Files\Python312\python.exe" "D:\Documents\NC\proteus-mcp\run_server.py"
+```

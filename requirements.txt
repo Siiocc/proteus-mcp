@@ -1,0 +1,5 @@
+mcp
+pywin32
+pillow
+numpy
+rapidocr_onnxruntime

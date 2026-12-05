@@ -154,22 +154,29 @@ def proteus_build(parts: list | None = None, wires: list | None = None, labels: 
     labels: [{"target": "U1:A.A", "name": "A"}, {"target": [x, y], "name": "S"}, ...]
     Parts are placed first (refs are assigned by ISIS in placement order: U1, U2 ... gates fill U1:A, U1:B ...),
     then wires and labels. Returns the final parts/pins and netlist so you can check the result.
-    offline=True (default) writes wires and labels straight into the project file and reloads it:
-    seconds instead of minutes and no mouse use. Wires then need explicit corners unless both ends
+    offline=True (default) writes components (kind "component", no mirror, only "Part Value" /
+    "Part Reference" fields), wires and labels straight into the project file and reloads it:
+    seconds instead of minutes and no mouse use. Generators, terminals, instruments and probes are
+    still placed in the GUI first. Refs of offline parts follow ISIS's scheme (U1:A, U1:B ...; R1 ...)
+    and the final refs are in the result. Wires then need explicit corners unless both ends
     are pins (a simple orthogonal route is generated); a pin can take only one wire, so join
     several pins with labels of the same name. offline=False draws everything in the GUI."""
     def f():
         log = []
+        offline_parts = []
         for spec in parts or []:
             spec = dict(spec)
-            item = spec.pop("item")
             spec.setdefault("kind", "component")
+            if offline and S.offline_ok(spec):
+                offline_parts.append(spec)
+                continue
+            item = spec.pop("item")
             r = S.place(item, spec.pop("x"), spec.pop("y"), report=False, **spec)
             log.append(r)
-        if offline and (wires or labels):
-            log.append({"offline": S.connect_offline(wires, labels)})
-        else:
-            D, _ = S.design() if (wires or labels) else (None, None)
+        if offline and (offline_parts or wires or labels):
+            log.append({"offline": S.build_offline(offline_parts, wires, labels)})
+        elif wires or labels:
+            D, _ = S.design()
             for w in wires or []:
                 log.append({"wire": S.wire(w, D)})
             for l in labels or []:

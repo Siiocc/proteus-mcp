@@ -570,29 +570,66 @@ class Session:
         p.set_mode("select")
         return {"label": name, "at": (lx, ly)}
 
-    def connect_offline(self, wires=(), labels=(), reload=True):
-        """Write wires and wire labels straight into ROOT.DSN, then reload the project.
-        No mouse, no foreground. wires: [[pt, pt, ...]]; labels: [{"target": pt, "name": str}],
-        pt = 'REF.PIN' or [x, y]. A label on a pin draws a 200-thou stub; a label on [x, y]
-        goes on a wire from this batch passing through that point (or a stub if a pin is there)."""
-        D, _ = self.design(save=True)
+    OFFLINE_FIELDS = {"part value", "part reference"}
+
+    def offline_ok(self, spec):
+        """Can this part spec be written straight into the file (no mouse)?"""
+        fields = {k.lower() for k in (spec.get("fields") or {})}
+        return (spec.get("kind", "component") == "component" and not spec.get("mirror")
+                and int(spec.get("rotation", 0)) % 90 == 0 and fields <= self.OFFLINE_FIELDS)
+
+    def build_offline(self, parts=(), wires=(), labels=(), reload=True):
+        """Write components, wires and wire labels straight into ROOT.DSN, then reload the project.
+        parts: [{"item", "x", "y", "rotation", "fields": {"Part Value", "Part Reference"}}] (components
+        only; devices not in the design yet are picked from the library first).
+        wires: [[pt, pt, ...]]; labels: [{"target": pt, "name": str}]; pt = 'REF.PIN' or [x, y].
+        A label on a pin draws a 200-thou stub; a label on [x, y] goes on a wire from this batch."""
+        D, nl = self.design(save=True)
+        missing = sorted({p["item"] for p in parts or [] if p["item"] not in D.devices})
+        if missing:
+            for dev in missing:
+                self.pick(dev)
+            D, nl = self.design(save=True)
+            still = [d for d in missing if d not in D.devices]
+            if still:
+                raise win.ProteusError(f"could not add {still} to the design")
         path = self.current_project()
         w = dsnwrite.Writer(path)
+        w.D.assign_refs(sdf.eid_map(nl))
+        new = []
         try:
+            for p in parts or []:
+                f = {k.lower(): v for k, v in (p.get("fields") or {}).items()}
+                ref = w.part(p["item"], int(p["x"]), int(p["y"]), int(p.get("rotation", 0)) % 360 * 10, 0,
+                             ref=f.get("part reference"), value=f.get("part value"))
+                new.append({"placed": p["item"], "ref": ref, "at": [p["x"], p["y"]]})
+
+            def pt(q):
+                if isinstance(q, str) and "." in q and not q.replace(",", "").replace("-", "").isdigit():
+                    ref, _, pin = q.rpartition(".")
+                    xy = w.new_pin(ref, pin)
+                    if xy:
+                        return xy
+                return self.resolve_point(D, q)[:2]
+
             for pts in wires or []:
-                w.wire([self.resolve_point(D, q)[:2] for q in pts])
+                w.wire([pt(q) for q in pts])
             for l in labels or []:
-                x, y, pin = self.resolve_point(D, l["target"])
-                if pin or w.pin_at((x, y)):
-                    w.label_pin((x, y), l["name"])
+                xy = pt(l["target"])
+                if w.pin_at(xy):
+                    w.label_pin(xy, l["name"])
                 else:
-                    w.label_on((x, y), l["name"])
-        except dsnwrite.WriteError as e:
+                    w.label_on(xy, l["name"])
+        except (dsnwrite.WriteError, KeyError) as e:
             raise win.ProteusError(str(e))
         info = w.save(path)
+        info["parts"] = new
         if reload:
             self.reload()
         return info
+
+    def connect_offline(self, wires=(), labels=(), reload=True):
+        return self.build_offline((), wires, labels, reload)
 
     def reload(self):
         """Re-open the current project from disk after an offline edit. Opening the project that
@@ -733,9 +770,11 @@ class Session:
         p = self.proteus()
         SHOTS.mkdir(parents=True, exist_ok=True)
         if what == "window":
-            im = win.capture(p.main)
+            with win.Unminimized(p.main):
+                im = win.capture(p.main)
         elif what == "canvas":
-            im = win.client_capture(p.canvas)
+            with win.Unminimized(p.main):
+                im = win.client_capture(p.canvas)
             if crop and self.view:
                 a = self.view.to_px(crop[0], crop[1])
                 b = self.view.to_px(crop[2], crop[3])

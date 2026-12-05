@@ -547,3 +547,29 @@ def find_button(d, caption):
                 win32gui.GetWindowText(c).replace("&", "").strip().lower() == cap:
             return c
     return None
+
+
+class Unminimized:
+    """If the window is minimized, restore it fully transparent and click-through without
+    activating it (so PrintWindow can render it), then minimize it again. The user sees nothing."""
+
+    def __init__(self, h):
+        self.h = h
+        self.ex = None
+
+    def __enter__(self):
+        if win32gui.IsIconic(self.h):
+            self.ex = win32gui.GetWindowLong(self.h, win32con.GWL_EXSTYLE)
+            win32gui.SetWindowLong(self.h, win32con.GWL_EXSTYLE,
+                                   self.ex | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT)
+            win32gui.SetLayeredWindowAttributes(self.h, 0, 0, win32con.LWA_ALPHA)
+            win32gui.ShowWindow(self.h, win32con.SW_SHOWNOACTIVATE)
+            time.sleep(0.8)
+        return self
+
+    def __exit__(self, *exc):
+        if self.ex is not None:
+            win32gui.ShowWindow(self.h, win32con.SW_SHOWMINNOACTIVE)
+            time.sleep(0.2)
+            win32gui.SetWindowLong(self.h, win32con.GWL_EXSTYLE, self.ex)
+        return False

@@ -40,7 +40,45 @@ HEADER = b"ISIS CIRCUIT FILE"
 WIRE_PREFIX = bytes.fromhex("00 1d 00 00 00 00 c0 9e 00 00 00 40 00 00 01 ff ff ff 00 ff ff ff 00 02 7f") + b"WIRE\0"
 # copied from a label ISIS 8.10 placed itself
 LABEL_ATTR = bytes.fromhex("00 00 00 00 00 00 30 00 00 00 30 e0 03 00 c0 19 03 00 00 00 00 00 01 20 ff 01")
+# text records of a component instance, as ISIS 8.10 writes them (attributes, style)
+TEXT_STYLES = [("0000000000003200000048d00500c0190300000000000120ff01", b"COMPONENT ID"),
+               ("0000020000003500000030e00300c0190300000000000120ff01", b"COMPONENT VALUE"),
+               ("0000020000003100000030e00300c0190300000000000020ff00", b"SUBCKT NAME"),
+               ("0000000004003000000030e00300c0190300000000000120ff01", b"PROPERTIES")]
 LABEL_TAIL = b"Default Font\0WIRE LABEL\0" + bytes(4)
+
+
+LIBRARY_DIRS = [r"D:\Proteus 8 Professional\DATA\LIBRARY",
+                r"C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\DATA\LIBRARY",
+                r"C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional\DATA\LIBRARY"]
+_PINOUT_CACHE = {}
+
+
+def library_pinout(key):
+    """Text of a *PINOUT block from the installed device libraries (first 200 bytes) or None."""
+    if key in _PINOUT_CACHE:
+        return _PINOUT_CACHE[key]
+    import glob
+    import os
+    files = []
+    for dr in [os.environ.get("PROTEUS_LIBRARY", "")] + LIBRARY_DIRS:
+        if dr and os.path.isdir(dr):
+            files += sorted(glob.glob(os.path.join(dr, "*.LIB")))
+    name = key[len(b"*PINOUT "):].strip().decode("latin-1").upper()
+    files.sort(key=lambda f: 0 if os.path.basename(f).upper()[:3] in name else 1)
+    out = None
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        i = data.find(key)
+        if i >= 0:
+            out = data[i:i + 200]
+            break
+    _PINOUT_CACHE[key] = out
+    return out
 
 
 class WriteError(Exception):
@@ -93,6 +131,10 @@ def route(a, b, da=None, db=None, lead=100):
     aa = (a[0] + da[0] * lead, a[1] + da[1] * lead) if da else a
     bb = (b[0] + db[0] * lead, b[1] + db[1] * lead) if db else b
     horiz = (da and da[1] == 0) or (not da and db and db[1] == 0) or (not da and not db)
+    if horiz and da and db and da[1] == 0 and db[1] == 0 and             (_sign(bb[0] - aa[0]) == -da[0] or _sign(aa[0] - bb[0]) == -db[0]) and aa[0] != bb[0]:
+        # the pins face away from each other: go around above (or below) both parts
+        yd = max(a[1], b[1]) + 500 if a[1] + b[1] >= 0 else min(a[1], b[1]) - 500
+        return clean([a, aa, (aa[0], yd), (bb[0], yd), bb, b])
     if horiz:
         mx = (aa[0] + bb[0]) // 2
         mx = round(mx / 100) * 100 if mx % 100 else mx
@@ -131,6 +173,7 @@ class Writer:
         self.nodes = []   # [[(x, y), [wire index, ...]]]
         self.wires = []   # [{"points": [...], "labels": [...]}]
         self.slot_patch = {}  # slot offset -> wire index
+        self.new_parts = []
 
     # -- pins and their pointer slots ------------------------------------------
     def _pin_slots(self):
@@ -177,12 +220,223 @@ class Writer:
             name = re.search(rb"\xff([\x01-\x20])", d[q:pr])
             label = d[q + name.start() + 2:q + name.start() + 2 + name.group(1)[0]].decode("latin-1") if name else ""
             out.append({"x": x // U, "y": y // U, "slot": end + 2, "dir": (dx, dy),
+                        "eid": struct.unpack_from("<H", d, s + 13)[0],
                         "name": label or dev[1:].decode("latin-1")})
         return out
 
     def pin_at(self, xy):
         c = self.pins.get(tuple(xy))
         return c[0] if c else None
+
+    # -- part objects (texts + properties + placement tail) -------------------
+    def part_object(self, part):
+        """Byte layout of a placed component: 00, four text records (ref, value, value/subckt,
+        properties), u32 len + property text, then the tail (u16 npins, lp device, x, y, rot,
+        mirror, eid, 9 bytes, npins * u32 wire pointers)."""
+        d = self.data
+        q = part.offset
+        k = d.rfind(b"Default Font\0COMPONENT ID\0", self.c1, q)
+        for n in range(0, 64):
+            s = k - 26 - 8 - n - 3
+            if d[s] == 0 and d[s + 1] == 0xFF and d[s + 2] == n:
+                break
+        else:
+            raise WriteError(f"cannot find the start of part {part.device} @ {part.x},{part.y}")
+        pos, texts = s + 1, []
+        for _ in range(4):
+            if d[pos] != 0xFF:
+                raise WriteError("unexpected part text layout")
+            n = d[pos + 1]
+            xy = pos + 2 + n
+            e = d.index(b"\0", xy + 8 + 26)
+            e = d.index(b"\0", e + 1) + 1 + 4
+            texts.append({"at": pos, "text": bytes(d[pos + 2:xy]).decode("latin-1"), "xy": xy, "end": e})
+            pos = e
+        ln = struct.unpack_from("<I", d, pos)[0]
+        tail = pos + 4 + ln
+        npins = len(self.D.devices[part.device].pins)
+        end = q + 25 + 4 * npins
+        if tail + 2 + 1 + len(part.device) != q:
+            raise WriteError("unexpected part tail layout")
+        return {"start": s, "texts": texts, "props": (pos, tail), "tail": tail, "end": end, "ref": texts[0]["text"]}
+
+    def refs(self):
+        out = {}
+        for p in self.D.parts:
+            try:
+                out[self.part_object(p)["ref"]] = p
+            except (WriteError, ValueError):
+                pass
+        return out
+
+    def symbol_bbox(self, device):
+        """(left, bottom, right, top) of the device graphic in thou: union of the bounding boxes
+        drawing primitives store after their style name; falls back to the pin extents."""
+        d = bytes(self.data[:self.c1])
+        nb = device.encode("latin-1")
+        boxes = []
+        for m in re.finditer(re.escape(bytes([len(nb)]) + nb), d):
+            s = m.end()
+            size = struct.unpack_from("<I", d, s + 4)[0] if s + 8 <= len(d) else 0
+            if not (40 < size < 1 << 20):
+                continue
+            body = d[s + 8:s + 4 + size]
+            stop = min([i for i in (body.find(b"$MKR"), body.find(b"$PIN")) if i >= 0] or [len(body)])
+            for c in re.finditer(rb"COMPONENT\x00", body[:stop]):
+                q = c.end()
+                if q + 20 > len(body):
+                    continue
+                if c.start() >= 26 and body[c.start() - 26] == 1:  # box: x, y, 0, w, h
+                    x, y, _, w, h = struct.unpack_from("<iiiii", body, q)
+                    if all(v % U == 0 for v in (x, y, w, h)):
+                        xs, ys = sorted((x, x + w)), sorted((y, y + h))
+                        boxes.append((xs[0] // U, ys[0] // U, xs[1] // U, ys[1] // U))
+                    continue
+                n, x1, y1, x2, y2 = struct.unpack_from("<Iiiii", body, q)
+                if 0 < n < 10000 and x1 <= x2 and y1 <= y2 and all(v % U == 0 for v in (x1, y1, x2, y2)):
+                    boxes.append((x1 // U, y1 // U, x2 // U, y2 // U))
+            if boxes:
+                break
+        if not boxes:
+            pts = [(pd.x, pd.y) for pd in self.D.devices[device].pins] or [(0, 0)]
+            return min(x for x, _ in pts), min(y for _, y in pts), max(x for x, _ in pts), max(y for _, y in pts)
+        return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+                max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+    def device_component_props(self, device):
+        """Property text a new instance starts with: the device's {*COMPONENT} section."""
+        props = self.D.devices[device].props
+        i = props.find("{*COMPONENT}")
+        if i < 0:
+            return "", None
+        sec = props[i + len("{*COMPONENT}"):]
+        ends = [j for j in (sec.find("\n*"), sec.find("\n{*")) if j >= 0]
+        sec = sec[:min(ends) + 1] if ends else sec
+        sec = sec[1:] if sec.startswith("\n") else sec
+        m = re.search(r"^\{VALUE=(.*)\}\n", sec, re.M)
+        value = m.group(1) if m else None
+        if m:
+            sec = sec[:m.start()] + sec[m.end():]
+        return sec, value
+
+    def part(self, device, x, y, rot10=0, mirror=0, ref=None, value=None):
+        """Place another instance of a device already used in the design (cloned from it)."""
+        if device not in self.D.devices:
+            raise WriteError(f"{device} is not in the design; pick it first (proteus_pick)")
+        src = next((p for p in self.D.parts if p.device == device), None)
+        if src is None:
+            return self._part_new(device, x, y, rot10, mirror, ref, value)
+        o = self.part_object(src)
+        d = self.data
+        eid = self._next_eid()
+        if ref is None:
+            ref = self.next_ref(device)
+        dx, dy = x - src.x, y - src.y
+        out = bytearray(b"\0")
+        for i, t in enumerate(o["texts"]):
+            rec = bytearray(d[t["at"]:t["end"]])
+            if i == 0 or (i == 1 and value is not None):
+                raw = (ref if i == 0 else value).encode("latin-1")
+                rec = bytearray(b"\xff" + bytes([len(raw)]) + raw) + rec[2 + rec[1]:]
+            n = rec[1]
+            tx, ty = struct.unpack_from("<ii", rec, 2 + n)
+            # text offset relative to the source origin, rotated with the part
+            ox, oy = tx // U - src.x, ty // U - src.y
+            ox, oy = dsn.tf(*dsn.tf(ox, oy, -src.rot10, 0), rot10, 0) if (rot10 or src.rot10) else (ox, oy)
+            struct.pack_into("<ii", rec, 2 + n, (x + ox) * U, (y + oy) * U)
+            out += rec
+        out += d[o["props"][0]:o["tail"]]
+        tail = bytearray(d[o["tail"]:o["end"]])
+        q = 2 + 1 + len(device)
+        struct.pack_into("<iihhI", tail, q, x * U, y * U, rot10, mirror, eid)
+        for i in range(len(self.D.devices[device].pins)):
+            struct.pack_into("<I", tail, q + 25 + 4 * i, 0)
+        out += tail
+        self.new_parts.append({"device": device, "x": x, "y": y, "rot10": rot10, "mirror": mirror,
+                               "eid": eid, "ref": ref, "bytes": bytes(out)})
+        self._register_new_pins(len(self.new_parts) - 1)
+        return ref
+
+    def elements(self, device):
+        """Gates per package, from the device's *PINOUT block (ELEMENTS=n)."""
+        m = re.search(r"PINOUT=([^\n]+)", self.D.devices[device].props)
+        name = (m.group(1).strip() if m else device).encode("latin-1")
+        d = bytes(self.data[:self.c1])
+        key = b"*PINOUT " + name + b"\n"
+        i = d.find(key)
+        blk = d[i:i + 200] if i >= 0 else library_pinout(key)
+        m = re.search(rb"ELEMENTS=(\d+)", blk or b"")
+        return int(m.group(1)) if m else 1
+
+    def _register_new_pins(self, idx):
+        n = self.new_parts[idx]
+        part = dsn.Part(n["device"], n["x"], n["y"], n["rot10"], n["mirror"], n["eid"], n["ref"])
+        n["part"] = part
+        for i, pd in enumerate(self.D.devices[n["device"]].pins):
+            node = part.pin_xy(pd)
+            bx, by = dsn.tf(pd.x, pd.y, part.rot10, part.mirror)
+            direction = (_sign(node[0] - part.x - bx), _sign(node[1] - part.y - by))
+            self.pins.setdefault(node, []).append({"slot": ("new", idx, i), "dir": direction,
+                                                   "name": f"{n['ref']}.{pd.name}"})
+
+    def new_pin(self, ref, pin):
+        """(x, y) of a pin of a part added in this batch, or None if ref is not one of them."""
+        for n in self.new_parts:
+            if n["ref"] == ref:
+                pins = self.D.devices[n["device"]].pins
+                c = [pd for pd in pins if pd.name == pin] or [pd for pd in pins if pd.number == pin] or                     [pd for pd in pins if pd.name.upper() == pin.upper()]
+                if not c:
+                    raise WriteError(f"{ref} ({n['device']}) has no pin {pin!r}")
+                return n["part"].pin_xy(c[0])
+        return None
+
+    def _part_new(self, device, x, y, rot10, mirror, ref, value=None):
+        """First instance of a picked device: texts laid out the way ISIS does it."""
+        eid = self._next_eid()
+        ref = ref or self.next_ref(device)
+        props, default = self.device_component_props(device)
+        value = value or default
+        l, b, r, t = self.symbol_bbox(device)
+        offs = [(l - 8, t + 8), (l - 8, b - 8), (l - 8, b - 108), (l - 8, b - 108)]
+        texts = [ref, value or device, device, ""]
+        out = bytearray(b"\x00")
+        for i, (attr, style) in enumerate(TEXT_STYLES):
+            raw = texts[i].encode("latin-1")
+            ox, oy = dsn.tf(*offs[i], rot10, 0) if rot10 else offs[i]
+            out += (b"\xff" + bytes([len(raw)]) + raw + struct.pack("<ii", (x + ox) * U, (y + oy) * U)
+                    + bytes.fromhex(attr) + b"Default Font\x00" + style + b"\x00" + bytes(4))
+        praw = props.encode("latin-1")
+        out += struct.pack("<I", len(praw)) + praw
+        npins = len(self.D.devices[device].pins)
+        nb = device.encode("latin-1")
+        out += struct.pack("<H", npins) + bytes([len(nb)]) + nb
+        out += struct.pack("<iihhI", x * U, y * U, rot10, mirror, eid) + bytes(9) + bytes(4 * npins)
+        self.new_parts.append({"device": device, "x": x, "y": y, "rot10": rot10, "mirror": mirror,
+                               "eid": eid, "ref": ref, "bytes": bytes(out)})
+        self._register_new_pins(len(self.new_parts) - 1)
+        return ref
+
+    def _next_eid(self):
+        return max([p.eid for p in self.D.parts] + [g["eid"] for g in self.generators()]
+                   + [n["eid"] for n in self.new_parts] + [0]) + 1
+
+    def next_ref(self, device):
+        """U<n>:<gate> like ISIS: fill free gates of an existing package of this device first."""
+        props = self.D.devices[device].props
+        gates = self.elements(device)
+        m = re.search(r"PREFIX=([A-Za-z_]+)", props)
+        prefix = m.group(1) if m else "U"
+        refs = self.refs()
+        used = set(refs) | {n["ref"] for n in self.new_parts}
+        same = [r for r, p in refs.items() if p.device == device] +                [n["ref"] for n in self.new_parts if n["device"] == device]
+        if gates > 1:
+            for r in sorted({x.split(":")[0] for x in same}, key=lambda r: int(re.sub(r"\D", "", r) or 0)):
+                for g in "ABCDEFGHIJKLMNOP"[:gates]:
+                    if f"{r}:{g}" not in used:
+                        return f"{r}:{g}"
+        nums = [int(m.group(1)) for r in used for m in [re.match(re.escape(prefix) + r"(\d+)", r)] if m]
+        base = f"{prefix}{max(nums + [0]) + 1}"
+        return f"{base}:A" if gates > 1 else base
 
     # -- building ---------------------------------------------------------------
     def _node(self, xy, wi):
@@ -200,7 +454,7 @@ class Writer:
             self._node(xy, wi)
             return
         slot = pin["slot"]
-        if struct.unpack_from("<I", self.data, slot)[0] or slot in self.slot_patch:
+        if slot in self.slot_patch or (not isinstance(slot, tuple) and struct.unpack_from("<I", self.data, slot)[0]):
             raise WriteError(f"pin {pin['name']} at {xy} already has a wire; connect to it with a label instead")
         self.slot_patch[slot] = wi
 
@@ -276,12 +530,24 @@ class Writer:
         for ni in range(len(self.nodes)):
             order.append(("n", ni))
             order += [("w", wi) for wi in range(len(self.wires)) if owner[wi] == ni]
-        off, woff = base, {}
+        parts_blob = bytearray()
+        pstart = []
+        for n in self.new_parts:
+            pstart.append(base + len(parts_blob))
+            parts_blob += n["bytes"]
+        off, woff = base + len(parts_blob), {}
         for kind, i in order:
             if kind == "w":
                 woff[i] = off
             off += 25 if kind == "n" else len(recs[i])
-        blob = b""
+        for slot, wi in self.slot_patch.items():
+            if isinstance(slot, tuple):
+                _, idx, i = slot
+                n = self.new_parts[idx]
+                npins = len(self.D.devices[n["device"]].pins)
+                pos = pstart[idx] - base + len(n["bytes"]) - 4 * npins + 4 * i
+                struct.pack_into("<I", parts_blob, pos, woff[wi])
+        blob = bytes(parts_blob)
         for kind, i in order:
             if kind == "n":
                 xy, ws = self.nodes[i]
@@ -291,7 +557,8 @@ class Writer:
                 blob += recs[i]
         d = bytearray(self.data)
         for slot, wi in self.slot_patch.items():
-            struct.pack_into("<I", d, slot, woff[wi])
+            if not isinstance(slot, tuple):
+                struct.pack_into("<I", d, slot, woff[wi])
         n = len(blob)
         for p in (self.p_head, self.p_tail):
             struct.pack_into("<I", d, p, struct.unpack_from("<I", d, p)[0] + n)

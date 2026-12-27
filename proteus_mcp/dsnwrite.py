@@ -197,7 +197,7 @@ class Writer:
     def generators(self):
         d = bytes(self.data)
         out = []
-        for m in re.finditer(rb"[\xbb\x39](.{4})(.{4}).{6}([\x01-\x20])", d[self.c1:self.c2], re.S):
+        for m in re.finditer(rb"(?=[\xbb\xbc\x39](.{4})(.{4}).{6}([\x01-\x20]))", d[self.c1:self.c2], re.S):
             s = self.c1 + m.start()
             x, y = struct.unpack("<ii", m.group(1) + m.group(2))
             if x % U or y % U:
@@ -419,7 +419,10 @@ class Writer:
 
     def _next_eid(self):
         return max([p.eid for p in self.D.parts] + [g["eid"] for g in self.generators()]
-                   + [n["eid"] for n in self.new_parts] + [0]) + 1
+                   + [n["eid"] for n in self.new_parts]
+                   # probes / generators also carry their id as text ("P" or "M" + 8 hex digits)
+                   + [int(m.group(1), 16) for m in re.finditer(rb"\t[A-Z]([0-9A-F]{8})", bytes(self.data))]
+                   + [0]) + 1
 
     def next_ref(self, device):
         """U<n>:<gate> like ISIS: fill free gates of an existing package of this device first."""

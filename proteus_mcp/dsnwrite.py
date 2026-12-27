@@ -197,7 +197,7 @@ class Writer:
     def generators(self):
         d = bytes(self.data)
         out = []
-        for m in re.finditer(rb"\xbb(.{4})(.{4}).{6}([\x01-\x20])", d[self.c1:self.c2], re.S):
+        for m in re.finditer(rb"[\xbb\x39](.{4})(.{4}).{6}([\x01-\x20])", d[self.c1:self.c2], re.S):
             s = self.c1 + m.start()
             x, y = struct.unpack("<ii", m.group(1) + m.group(2))
             if x % U or y % U:
@@ -238,7 +238,7 @@ class Writer:
         k = d.rfind(b"Default Font\0COMPONENT ID\0", self.c1, q)
         for n in range(0, 64):
             s = k - 26 - 8 - n - 3
-            if d[s] == 0 and d[s + 1] == 0xFF and d[s + 2] == n:
+            if d[s] in (0, 8) and d[s + 1] == 0xFF and d[s + 2] == n:
                 break
         else:
             raise WriteError(f"cannot find the start of part {part.device} @ {part.x},{part.y}")
@@ -253,7 +253,8 @@ class Writer:
             texts.append({"at": pos, "text": bytes(d[pos + 2:xy]).decode("latin-1"), "xy": xy, "end": e})
             pos = e
         ln = struct.unpack_from("<I", d, pos)[0]
-        tail = pos + 4 + ln
+        # short property text is kept inside the 4th text record and not repeated here
+        tail = pos + 4 + (0 if texts[3]["text"] else ln)
         npins = len(self.D.devices[part.device].pins)
         end = q + 25 + 4 * npins
         if tail + 2 + 1 + len(part.device) != q:
@@ -332,7 +333,7 @@ class Writer:
         if ref is None:
             ref = self.next_ref(device)
         dx, dy = x - src.x, y - src.y
-        out = bytearray(b"\0")
+        out = bytearray([d[o["start"]]])  # 0 = plain, 8 = animated (LED, 7-segment ...)
         for i, t in enumerate(o["texts"]):
             rec = bytearray(d[t["at"]:t["end"]])
             if i == 0 or (i == 1 and value is not None):
